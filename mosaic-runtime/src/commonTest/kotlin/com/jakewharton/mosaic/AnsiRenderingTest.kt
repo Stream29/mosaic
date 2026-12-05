@@ -55,17 +55,13 @@ class AnsiRenderingTest {
 				"""
 				|Hello
 				|World!
-				|${CSI}1A${CSI}3C$cursorVisibilityEnable
+				|${CSI}1F${CSI}3C$cursorVisibilityEnable
 				""".trimMargin().wrapWithAnsiSynchronizedUpdate().replaceLineEndingsWithCRLF(),
 			)
 
 			cursorPosition = TerminalCursorPosition(row = 0, column = 1)
 			assertThat(awaitSnapshot()).isEqualTo(
-				"""
-				|${CSI}1F${clearLine}Hello
-				|${clearLine}World!
-				|${CSI}2A${CSI}1C
-				""".trimMargin().wrapWithAnsiSynchronizedUpdate().replaceLineEndingsWithCRLF(),
+				"${CSI}1F${CSI}1C".wrapWithAnsiSynchronizedUpdate(),
 			)
 		}
 	}
@@ -80,7 +76,7 @@ class AnsiRenderingTest {
 			assertThat(awaitSnapshot()).isEqualTo(
 				"""
 				|Hello
-				|${CSI}1A${CSI}1C$cursorVisibilityEnable
+				|${CSI}1F${CSI}1C$cursorVisibilityEnable
 				""".trimMargin().wrapWithAnsiSynchronizedUpdate().replaceLineEndingsWithCRLF(),
 			)
 
@@ -89,9 +85,7 @@ class AnsiRenderingTest {
 				Text("Hello")
 			}
 			assertThat(awaitSnapshot()).isEqualTo(
-				("\r${clearLine}Hello\n$cursorVisibilityDisable")
-					.wrapWithAnsiSynchronizedUpdate()
-					.replaceLineEndingsWithCRLF(),
+				"${CSI}1E$cursorVisibilityDisable".wrapWithAnsiSynchronizedUpdate(),
 			)
 		}
 	}
@@ -123,13 +117,12 @@ class AnsiRenderingTest {
 			}
 
 			assertThat(awaitSnapshot()).isEqualTo(
-				"""
-				|${cursorUp(2)}${clearLine}Hel
-				|${clearLine}lo
-				|Wor
-				|ld!
-				|
-				""".trimMargin().wrapWithAnsiSynchronizedUpdate().replaceLineEndingsWithCRLF(),
+				(
+					"${CSI}2FHel$clearLine" +
+						"${CSI}1Elo$clearLine" +
+						"${CSI}1EWor\r\n" +
+						"ld!\r\n"
+					).wrapWithAnsiSynchronizedUpdate(),
 			)
 		}
 	}
@@ -163,11 +156,11 @@ class AnsiRenderingTest {
 			}
 
 			assertThat(awaitSnapshot()).isEqualTo(
-				"""
-				|${cursorUp(4)}${clearLine}Hello
-				|${clearLine}World!
-				|$clearDisplay
-				""".trimMargin().wrapWithAnsiSynchronizedUpdate().replaceLineEndingsWithCRLF(),
+				(
+					"${CSI}4FHello" +
+						"${CSI}1EWorld!" +
+						"${CSI}1E$clearDisplay"
+					).wrapWithAnsiSynchronizedUpdate(),
 			)
 		}
 	}
@@ -400,6 +393,112 @@ class AnsiRenderingTest {
 
 			assertThat(surface.render(AnsiLevel.TRUECOLOR, supportsKittyUnderlines = false))
 				.isEqualTo(transition.expected)
+		}
+	}
+
+	@Test fun unchangedFrameEmitsEmptyOutput() = runTest {
+		runMosaicTest(RenderingSnapshots(rendering)) {
+			setContent {
+				Column {
+					Text("Alpha")
+					Text("Beta")
+				}
+			}
+
+			assertThat(awaitSnapshot()).isEqualTo(
+				"""
+				|Alpha
+				|Beta
+				|
+				""".trimMargin().wrapWithAnsiSynchronizedUpdate().replaceLineEndingsWithCRLF(),
+			)
+
+			setContent {
+				Column {
+					Text("Alpha")
+					Text("Beta")
+				}
+			}
+
+			assertThat(awaitSnapshot()).isEqualTo("")
+		}
+	}
+
+	@Test fun diffSkipsUnchangedRowsAndHidesCursorDuringRedraw() = runTest {
+		runMosaicTest(RenderingSnapshots(rendering)) {
+			var middle by mutableStateOf("MiddleLine")
+			setContent {
+				TerminalCursor(TerminalCursorPosition(row = 2, column = 2))
+				Column {
+					Text("Top")
+					Text(middle)
+					Text("Bottom")
+				}
+			}
+
+			assertThat(awaitSnapshot()).isEqualTo(
+				"""
+				|Top
+				|MiddleLine
+				|Bottom
+				|${CSI}1F${CSI}2C$cursorVisibilityEnable
+				""".trimMargin().wrapWithAnsiSynchronizedUpdate().replaceLineEndingsWithCRLF(),
+			)
+
+			middle = "Mid"
+			assertThat(awaitSnapshot()).isEqualTo(
+				(
+					"$cursorVisibilityDisable" +
+						"${CSI}1FMid$clearLine" +
+						"${CSI}1E${CSI}2C$cursorVisibilityEnable"
+					).wrapWithAnsiSynchronizedUpdate(),
+			)
+		}
+	}
+
+	@Test fun tailClearSkippedWhenRowFillsTerminalWidthIncludingWideCjk() = runTest {
+		val fixedWidthRendering = AnsiRendering(
+			capabilities = TestTerminal.Capabilities(synchronizedOutput = false),
+			terminalWidth = { 4 },
+		)
+		runMosaicTest(RenderingSnapshots(fixedWidthRendering)) {
+			var text by mutableStateOf("abcd")
+			setContent {
+				Text(text)
+			}
+
+			assertThat(awaitSnapshot()).isEqualTo("abcd\r\n")
+
+			// Two 2-cell CJK characters fill all 4 columns (cursor enters pending-wrap).
+			// Emitting CSI K here would erase the trailing wide character.
+			text = "中文"
+			assertThat(awaitSnapshot()).isEqualTo("${CSI}1F中文${CSI}1E")
+
+			// Shrinking to 2 columns is strictly below terminal width, so tail CSI K is safe.
+			text = "中"
+			assertThat(awaitSnapshot()).isEqualTo("${CSI}1F中$clearLine${CSI}1E")
+		}
+	}
+
+	@Test fun terminalWidthChangeInvalidatesRowCache() = runTest {
+		var width = 10
+		val dynamicWidthRendering = AnsiRendering(
+			capabilities = TestTerminal.Capabilities(synchronizedOutput = false),
+			terminalWidth = { width },
+		)
+		runMosaicTest(RenderingSnapshots(dynamicWidthRendering)) {
+			setContent {
+				Text("Hello")
+			}
+
+			assertThat(awaitSnapshot()).isEqualTo("Hello\r\n")
+
+			width = 8
+			setContent {
+				Text("Hello")
+			}
+
+			assertThat(awaitSnapshot()).isEqualTo("${CSI}1FHello$clearLine${CSI}1E")
 		}
 	}
 }

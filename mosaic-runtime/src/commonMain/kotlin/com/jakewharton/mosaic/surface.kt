@@ -176,6 +176,15 @@ internal class TextSurface(
 	}
 
 	override fun appendRowTo(appendable: Appendable, row: Int, ansiLevel: AnsiLevel, supportsKittyUnderlines: Boolean) {
+		appendRowAndMeasureVisualWidth(appendable, row, ansiLevel, supportsKittyUnderlines)
+	}
+
+	internal fun appendRowAndMeasureVisualWidth(
+		appendable: Appendable,
+		row: Int,
+		ansiLevel: AnsiLevel,
+		supportsKittyUnderlines: Boolean,
+	): Int {
 		// Reused heap allocation for building ANSI attributes inside the loop.
 		val attributes = mutableListOf<String>()
 
@@ -192,6 +201,7 @@ internal class TextSurface(
 			}
 		}
 
+		var visualWidth = 0
 		var lastPixel = blankPixel
 		for (columnIndex in rowStart until rowStop) {
 			val pixel = cells[columnIndex]
@@ -283,6 +293,7 @@ internal class TextSurface(
 			}
 
 			appendable.append(pixel.text)
+			visualWidth += pixel.cellWidth
 			lastPixel = pixel
 		}
 
@@ -299,6 +310,8 @@ internal class TextSurface(
 			appendable.append(ansiReset)
 			appendable.append(ansiClosingCharacter)
 		}
+
+		return visualWidth
 	}
 
 	private fun MutableList<String>.addColor(

@@ -22,6 +22,7 @@ import com.jakewharton.mosaic.layout.MosaicNode
 import com.jakewharton.mosaic.layout.MosaicNodeOwner
 import com.jakewharton.mosaic.layout.PointerEvent
 import com.jakewharton.mosaic.layout.PointerOwner
+import com.jakewharton.mosaic.terminal.Event
 import com.jakewharton.mosaic.terminal.KeyboardEvent
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.terminal.MouseTracking
@@ -36,11 +37,16 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.coroutineContext
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart.UNDISPATCHED
 import kotlinx.coroutines.Dispatchers.Unconfined
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.Channel.Factory.CONFLATED
 import kotlinx.coroutines.channels.Channel.Factory.UNLIMITED
 import kotlinx.coroutines.channels.consumeEach
 import kotlinx.coroutines.delay
@@ -78,36 +84,62 @@ public suspend fun runMosaic(
 	val rendering = if (env("MOSAIC_DEBUG_RENDERING") == "true") {
 		DebugRendering(terminal.capabilities)
 	} else {
-		AnsiRendering(terminal.capabilities)
+		AnsiRendering(
+			capabilities = terminal.capabilities,
+			terminalWidth = { terminal.state.size.value.columns },
+		)
 	}
 
-	runMosaicComposition(terminal, rendering, content)
+	runMosaicComposition(terminal = terminal, rendering = rendering, content = content)
 }
+
+internal val DefaultFrameInterval: Duration = 16.milliseconds
 
 internal suspend fun runMosaicComposition(
 	terminal: Terminal,
 	rendering: Rendering,
+	frameInterval: Duration = DefaultFrameInterval,
+	timeSource: TimeSource = TimeSource.Monotonic,
+	onOutput: (String) -> Unit = ::print,
 	content: @Composable () -> Unit,
 ) {
 	val clock = BroadcastFrameClock()
+	val frameRequests = Channel<Unit>(CONFLATED)
+	var drewInCurrentFrame = false
 	val mosaicComposition = MosaicComposition(
 		coroutineContext = coroutineContext + clock,
 		onDraw = { rootNode ->
-			print(rendering.render(rootNode).toString())
+			drewInCurrentFrame = true
+			val output = rendering.render(rootNode).toString()
+			if (output.isNotEmpty()) {
+				onOutput(output)
+			}
 		},
 		terminal = terminal,
+		onFrameRequested = { frameRequests.trySend(Unit) },
 	)
 
 	mosaicComposition.setContent(content)
 
 	mosaicComposition.scope.launch {
-		while (true) {
+		var lastFrameMark: TimeMark? = null
+		var consecutiveNoDrawFrames = 0
+		for (ignored in frameRequests) {
+			val remaining = lastFrameMark?.let { frameInterval - it.elapsedNow() }
+			if (remaining != null && remaining > Duration.ZERO) {
+				delay(remaining)
+			}
+			drewInCurrentFrame = false
 			clock.sendFrame(nanoTime())
-
-			// We need to yield in order for other coroutines on this dispatcher to run, otherwise
-			// this is effectively a spin loop. We do a delay instead of a yield since dispatchers
-			// are not required to support yield, but reasonable delay support is almost a guarantee.
-			delay(1)
+			if (drewInCurrentFrame) {
+				consecutiveNoDrawFrames = 0
+				lastFrameMark = timeSource.markNow()
+			} else {
+				consecutiveNoDrawFrames++
+				if (consecutiveNoDrawFrames >= 2) {
+					lastFrameMark = timeSource.markNow()
+				}
+			}
 		}
 	}
 
@@ -141,13 +173,18 @@ internal class MosaicComposition(
 	coroutineContext: CoroutineContext,
 	private val onDraw: (Mosaic) -> Unit,
 	private val terminal: Terminal,
+	private val onFrameRequested: (() -> Unit)? = null,
 ) : Mosaic,
 	LifecycleOwner,
 	MosaicNodeOwner {
+	private fun requestFrame() {
+		onFrameRequested?.invoke()
+	}
+
 	private val externalClock = checkNotNull(coroutineContext[MonotonicFrameClock]) {
 		"Mosaic requires an external MonotonicFrameClock in its coroutine context"
 	}
-	private val internalClock = BroadcastFrameClock()
+	private val internalClock = BroadcastFrameClock(onNewAwaiters = ::requestFrame)
 
 	private val job = Job(coroutineContext[Job])
 	private val composeContext = coroutineContext + job + internalClock
@@ -157,14 +194,20 @@ internal class MosaicComposition(
 
 	private val applier = MosaicNodeApplier(
 		owner = this,
-		onChanges = { needLayout = true },
+		onChanges = {
+			needLayout = true
+			requestFrame()
+		},
 	)
 	val rootNode = applier.root
 	private val recomposer = Recomposer(composeContext)
 	private val composition = Composition(applier, recomposer)
 
 	private val staticLogs = Channel<Any>(UNLIMITED)
-	private val staticLogger = StaticLogger(staticLogs) { needDraw = true }
+	private val staticLogger = StaticLogger(staticLogs) {
+		needDraw = true
+		requestFrame()
+	}
 
 	/** `null` means that the terminal cursor must be hidden. */
 	private var terminalCursorPosition: TerminalCursorPosition? = null
@@ -172,10 +215,16 @@ internal class MosaicComposition(
 		if (terminalCursorPosition != position) {
 			terminalCursorPosition = position
 			needDraw = true
+			requestFrame()
 		}
 	}
 	private val focusOwner = FocusOwner(terminalCursorController::updateFocus)
 	private val pointerOwner = PointerOwner()
+	private val pendingEvents: Channel<Event>? = if (onFrameRequested != null) {
+		Channel(UNLIMITED)
+	} else {
+		null
+	}
 
 	override val lifecycle = LifecycleRegistry.createUnsafe(this)
 
@@ -225,9 +274,20 @@ internal class MosaicComposition(
 
 	init {
 		GlobalSnapshotManager().ensureStarted(scope)
+		startEventForwarder()
 		startRecomposer()
 		startFrameListener()
 		applyObserverHandle = registerSnapshotApplyObserver()
+	}
+
+	private fun startEventForwarder() {
+		val buffer = pendingEvents ?: return
+		scope.launch(start = UNDISPATCHED) {
+			for (event in terminal.events) {
+				buffer.trySend(event)
+				requestFrame()
+			}
+		}
 	}
 
 	private fun performLayout(draw: Boolean = true) {
@@ -258,11 +318,13 @@ internal class MosaicComposition(
 			performDraw()
 		} else {
 			needDraw = true
+			requestFrame()
 		}
 	}
 
 	override fun onRequestRelayout(node: MosaicNode) {
 		needLayout = true
+		requestFrame()
 	}
 
 	override fun measureAndLayout(node: MosaicNode) {
@@ -289,6 +351,7 @@ internal class MosaicComposition(
 		}
 		focusOwner.performPendingBringIntoView()
 		needDraw = true
+		requestFrame()
 	}
 
 	private fun performDraw() {
@@ -349,9 +412,11 @@ internal class MosaicComposition(
 		return Snapshot.registerApplyObserver { changedStates, _ ->
 			if (!needLayout) {
 				var setDraw = needDraw
+				var requested = false
 				for (state in changedStates) {
 					if (state in readStatesOnLayout) {
 						needLayout = true
+						requested = true
 						break
 					}
 					if (setDraw) {
@@ -360,7 +425,11 @@ internal class MosaicComposition(
 					if (state in readStatesOnDraw) {
 						setDraw = true
 						needDraw = true
+						requested = true
 					}
+				}
+				if (requested) {
+					requestFrame()
 				}
 			}
 		}
@@ -379,8 +448,9 @@ internal class MosaicComposition(
 			do {
 				externalClock.withFrameNanos { nanos ->
 					// Drain pending input events before triggering the frame.
+					val eventSource = pendingEvents ?: terminal.events
 					while (true) {
-						val event = terminal.events.tryReceive().getOrNull() ?: break
+						val event = eventSource.tryReceive().getOrNull() ?: break
 						when (event) {
 							is KeyboardEvent -> {
 								val keyEvent = event.toKeyEventOrNull() ?: continue
